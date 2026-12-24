@@ -9,6 +9,11 @@ import { Search } from "lucide-react";
 import { usePlayerStore, LyricsLine } from "@/store/usePlayerStore";
 import { useRouter, useSearchParams } from "next/navigation";
 import { encodeTrackUrl, parseLrc, parseTrackKey, staticTrackKey } from "@/lib/utils";
+import {
+  forgetFollowing,
+  rememberFollowing,
+  wasFollowingBeforeReload,
+} from "@/lib/follow-memory";
 
 const UI_TEXT = {
   ko: {
@@ -288,6 +293,12 @@ export default function ClientHome({
     const trackIdForStore =
       initialTrack.id || staticTrackKey(initialTrack.artist, initialTrack.title);
 
+    // 재생을 따라가던 화면이 새로고침되어 다시 열린 것이라면, 주소에 남아 있는 곡은
+    // 사용자가 고른 곡이 아닙니다. 고정은 하되 임시로 표시해 두어, 재생 중인 곡이
+    // 확인되는 대로 폴러가 풀고 다시 따라가게 합니다.
+    const resumesFollowing = wasFollowingBeforeReload();
+    if (!resumesFollowing) forgetFollowing();
+
     // 사용자가 이 곡을 직접 열었다는 사실을 고정해 둡니다.
     // 이렇게 해 두면 스포티파이에서 다른 곡이 재생 중이어도 폴러가
     // 화면의 곡 정보를 덮어쓰지 않습니다.
@@ -306,6 +317,7 @@ export default function ClientHome({
       isInitialized: true,
       trackId: trackIdForStore,
       pinnedTrackId: trackIdForStore,
+      pinIsProvisional: resumesFollowing,
     };
 
     // Split plain lyrics by newline and convert to LyricsLine format
@@ -352,7 +364,7 @@ export default function ClientHome({
   useEffect(() => {
     if (!isLyricPageInitial) return;
     return () => {
-      usePlayerStore.setState({ pinnedTrackId: null });
+      usePlayerStore.setState({ pinnedTrackId: null, pinIsProvisional: false });
     };
   }, [isLyricPageInitial]);
 
@@ -363,9 +375,17 @@ export default function ClientHome({
   // GlobalHooks에서만 호출합니다. 여기서 또 부르면 진행 위치가 두 배로 빨라집니다.
   useLyricsFetcher(); // Fetch lyrics when track changes
 
-  const { title, artist, isPlaying, trackId, provider } = usePlayerStore();
+  const { title, artist, isPlaying, trackId, provider, pinnedTrackId } = usePlayerStore();
   const router = useRouter();
   const searchParams = useSearchParams();
+
+  // 가사 화면이 재생을 따라가는 동안에는 그 사실을 기억해 둡니다. 휴대폰이
+  // 백그라운드의 탭을 내렸다가 다시 불러와도, 주소에 남은 예전 곡에 묶이지 않고
+  // 재생 중인 곡을 이어서 따라가기 위해서입니다.
+  const isFollowingPlayback = provider === "spotify" && !pinnedTrackId;
+  useEffect(() => {
+    if (isLyricPageInitial && isFollowingPlayback) rememberFollowing();
+  }, [isLyricPageInitial, isFollowingPlayback]);
 
   // Handle URL Query Params for consistency (Album Art, Album Name)
   useEffect(() => {

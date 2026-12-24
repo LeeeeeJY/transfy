@@ -34,6 +34,8 @@
 1. **인증 (Auth)**: 사용자가 `NextAuth`를 통해 Spotify 계정으로 로그인합니다.
 2. **상태 동기화 (Sync)**:
     - **Spotify**: 클라이언트(`useSpotifyPoller`)가 주기적으로 API를 호출하여 재생 정보를 가져옵니다.
+    - 폴링 사이의 재생 위치는 `src/lib/playback-clock.ts`의 시계가 이어 줍니다. 자세한
+      규칙은 아래 3.1.3에 정리했습니다.
 3. **가사 검색 (Lyrics Fetching)**:
     - 트랙이 변경되면 `LRCLIB` API에 `track_name`, `artist_name`, `duration`을 보내 싱크 가사를 요청합니다.
     - 조회한 가사 원문은 7일간 서버 캐시에 저장하므로, LRCLIB가 일시적으로 응답하지
@@ -59,6 +61,15 @@
 또한 사용자가 직접 선택한 곡은 `pinnedTrackId`로 고정해 두므로, 스포티파이에서
 다른 곡이 재생 중이어도 폴러가 화면의 곡 정보를 덮어쓰지 않습니다.
 
+가사 화면의 주소에는 처음 연 곡이 남아 있습니다. 재생을 따라가며 곡이 바뀐 뒤에
+화면이 새로고침되면(휴대폰 브라우저가 백그라운드의 탭을 메모리에서 내렸다가 다시
+불러오는 경우 포함) 주소의 곡으로 다시 고정되는데, 이 곡은 사용자가 고른 곡이
+아닙니다. `src/lib/follow-memory.ts`가 "이 주소에서 재생을 따라가고 있었다"는 사실을
+sessionStorage에 남겨 두었다가, 같은 주소가 새로고침으로 다시 열렸을 때만
+`pinIsProvisional`(임시 고정)로 표시합니다. 폴러는 임시 고정을 재생 중인 곡이 확인되는
+대로 풀고 재생을 따라갑니다. 화면을 한 번이라도 이동한 뒤에 같은 주소로 들어오는 것은
+사용자가 그 곡을 고른 것이므로 임시 고정으로 보지 않습니다.
+
 ### 3.1.2 표시 이름 (Display Names)
 스포티파이와 아이튠즈 미국 스토어는 국내 발매곡도 로마자 표기로 돌려줍니다("IU",
 "BTS"). `src/lib/itunes-locale.ts`는 아이튠즈 lookup을 사용자의 표시 언어에 해당하는
@@ -72,9 +83,38 @@
 전달합니다. 결과가 로마자 표기 그대로라면 다른 발매본의 이름을 잘못 붙이지 않도록
 바꾸지 않고, 조회 결과는 30일간 캐시합니다.
 
+### 3.1.3 재생 위치 동기화 (Playback Position)
+스포티파이의 재생 위치는 3초에 한 번만 확인할 수 있으므로, 그 사이에는 마지막으로
+확인한 위치에 흐른 시간을 더해 화면을 움직입니다. 이때 지켜야 하는 원칙은
+**화면의 위치가 시간이 지나면 반드시 실제 재생 위치로 돌아와야 한다**는 것입니다.
+다른 앱을 보는 사이에 재생이 잠깐 끊기거나 응답이 늦어 위치가 어긋나더라도, 곡이
+끝날 때까지 어긋난 채로 남으면 안 됩니다.
+
+- **측정 범위**: 스포티파이는 요청을 받은 뒤 응답을 보내기 전의 어느 순간에 위치를
+  잽니다. 따라서 응답을 받은 시점의 실제 위치는 "알려 준 위치"와 "알려 준 위치 + 왕복
+  시간" 사이에 있습니다. 화면의 위치가 이 범위 안이면 그대로 두고, 벗어났을 때만
+  고칩니다. 화면을 다시 켠 직후처럼 응답이 느릴 때는 범위가 넓어져서, 느린 응답
+  하나가 멀쩡한 위치를 흔들지 못합니다.
+- **뒤처졌을 때**: 바로 앞으로 옮깁니다.
+- **조금 앞섰을 때(1.5초 이내)**: 위치를 뒤로 옮기면 가사 줄이 되돌아가며 화면이
+  튀므로, 절반 속도로 흘려서 실제 위치가 따라오게 합니다.
+- **많이 앞섰을 때**: 사용자가 되감은 것이므로 바로 옮깁니다.
+
+폴링 자체도 스스로 회복하도록 되어 있습니다. 타이머는 멈추지 않고 돌되 화면이 가려진
+동안에는 조회만 건너뛰므로, 화면이 다시 보인다는 이벤트를 놓쳐도 다음 주기에 조회를
+재개합니다. 조회 실패는 "재생 중인 곡 없음"과 구분하여 지금 상태를 유지하고(15초 넘게
+확인하지 못하면 재생 중 표시만 내립니다), 토큰이 만료되어 401이 오면
+`useSessionRefresh`로 세션을 갱신합니다. 화면이 멈춰 있던 동안 묵은 응답과, 순서가
+뒤바뀌어 늦게 도착한 응답은 버립니다.
+
+NextAuth의 `refetchOnWindowFocus`는 꺼 두었습니다. 창으로 돌아올 때의 세션 조회가
+실패하면 세션을 비워 버리는데, 휴대폰에서는 다른 앱에서 돌아온 직후에 첫 요청이
+실패하는 일이 흔해서 화면이 로그아웃된 것처럼 바뀌었습니다. 같은 갱신을 실패해도
+세션을 지우지 않는 `update()`로 `useSessionRefresh`가 대신 합니다.
+
 ### 3.2 상태 관리 (Zustand Store)
 `usePlayerStore`는 애플리케이션의 전역 상태를 관리합니다.
-- **Playback**: `isPlaying`, `trackId`, `pinnedTrackId`, `title`, `artist`, `progressMs`
+- **Playback**: `isPlaying`, `trackId`, `pinnedTrackId`, `pinIsProvisional`, `title`, `artist`, `progressMs`
 - **Display**: `localizedTitle`, `localizedArtist` (발매 지역 표기. 조회에는 쓰지 않습니다)
 - **Lyrics**: `lyrics` (Array of time, text, translation), `isLoadingLyrics`, `isTranslating`
 - **Settings**: `showTranslation`, `targetLanguage`
@@ -92,10 +132,13 @@ src/
 │   ├── PlayerControls.tsx # 하단 컨트롤바 (언어 설정 등)
 ├── hooks/
 │   ├── useLyricsFetcher.ts # 가사 검색 및 번역 로직
+│   ├── useSessionRefresh.ts # 세션(액세스 토큰) 갱신
 │   └── useSpotifyPoller.ts # 스포티파이 폴링 훅
 ├── lib/
 │   ├── auth.ts         # NextAuth 설정
+│   ├── follow-memory.ts # 새로고침 뒤에도 재생 따라가기를 이어 가기 위한 기록
 │   ├── lrclib.ts       # 가사 API 헬퍼
+│   ├── playback-clock.ts # 폴링 사이의 재생 위치 계산
 │   └── spotify.ts      # 스포티파이 API 헬퍼
 └── store/
     └── usePlayerStore.ts # Zustand 스토어
