@@ -43,6 +43,14 @@ interface PlayerState {
    * 정보로 화면을 덮어쓰지 않습니다.
    */
   pinnedTrackId: string | null;
+  /**
+   * 고정이 임시인지 여부.
+   *
+   * 재생을 따라가던 가사 화면이 새로고침되면(휴대폰이 백그라운드의 탭을 메모리에서
+   * 내렸다가 다시 여는 경우 포함) 주소에 남아 있는 곡으로 다시 고정됩니다. 이 고정은
+   * 사용자가 고른 것이 아니므로, 재생 중인 곡이 확인되는 대로 풀고 재생을 따라갑니다.
+   */
+  pinIsProvisional: boolean;
   provider: "spotify" | "apple" | "none"; // For tracking source
 
   // Flat properties for easier access (to match ClientHome usage)
@@ -111,6 +119,7 @@ export const usePlayerStore = create<PlayerState>((set) => ({
   isLoadingLyrics: false,
   isTranslating: false,
   pinnedTrackId: null,
+  pinIsProvisional: false,
   provider: 'none',
 
   // Flat properties defaults
@@ -162,6 +171,7 @@ export const usePlayerStore = create<PlayerState>((set) => ({
     duration: 0,
     isTranslating: false,
     pinnedTrackId: null,
+    pinIsProvisional: false,
     localizedTitle: null,
     localizedArtist: null
   }),
@@ -175,7 +185,7 @@ export const usePlayerStore = create<PlayerState>((set) => ({
   setIsLoadingLyrics: (loading) => set({ isLoadingLyrics: loading }),
   setLoadingLyrics: (loading) => set({ isLoadingLyrics: loading }), // Alias implementation
   setIsTranslating: (translating) => set({ isTranslating: translating }),
-  setPinnedTrackId: (trackId) => set({ pinnedTrackId: trackId }),
+  setPinnedTrackId: (trackId) => set({ pinnedTrackId: trackId, pinIsProvisional: false }),
   setProvider: (provider) => set({ provider }),
   setLocalizedNames: (names) => set({
     localizedTitle: names?.title ?? null,

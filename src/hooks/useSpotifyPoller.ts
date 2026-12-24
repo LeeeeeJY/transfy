@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
 import { useSession } from "next-auth/react";
 import { usePlayerStore } from "@/store/usePlayerStore";
-import { getCurrentlyPlaying } from "@/lib/spotify";
+import { useSessionRefresh } from "@/hooks/useSessionRefresh";
+import { getCurrentlyPlaying, type SpotifyCurrentlyPlaying } from "@/lib/spotify";
+import { readClock, syncClock, type PlaybackClock } from "@/lib/playback-clock";
 import { externalTrackKey, normalizeForMatch } from "@/lib/utils";
 
 /** 재생 상태 조회 주기 */
@@ -9,11 +11,20 @@ const POLL_INTERVAL_MS = 3000;
 /** 진행 위치를 부드럽게 이어 주는 로컬 타이머 주기 */
 const PROGRESS_TICK_MS = 100;
 /**
- * 폴링 결과가 지금 보고 있는 위치보다 이만큼 뒤라면, 실제로 되감긴 것이 아니라
- * 응답 지연이나 스포티파이 쪽 측정 오차로 봅니다. 이 범위를 넘어서면 사용자가
- * 직접 구간을 이동한 것으로 보고 그대로 반영합니다.
+ * 화면으로 돌아왔다는 신호는 여러 이벤트로 겹쳐 들어옵니다. 그 가운데 하나에만
+ * 반응하도록, 방금 돌아온 것으로 처리했다면 나머지 신호는 넘깁니다.
  */
-const BACKWARD_TOLERANCE_MS = 2500;
+const RESUME_POLL_GAP_MS = 1000;
+/**
+ * 응답이 이보다 늦게 도착했다면 버립니다. 요청을 보낸 뒤 화면이 백그라운드로 내려가
+ * 멈춰 있다가, 돌아온 다음에야 처리된 예전 응답입니다.
+ */
+const MAX_RESPONSE_AGE_MS = 10 * 1000;
+/**
+ * 재생 상태를 이만큼 확인하지 못하면 재생 중 표시를 내립니다. 조회가 한두 번 실패한
+ * 것만으로 화면이 멈춘 것처럼 바뀌지 않도록 여유를 둡니다.
+ */
+const PLAYBACK_STALE_MS = 15 * 1000;
 
 /**
  * 지금 재생 중인 곡이, 사용자가 직접 열어 둔(고정한) 곡과 같은 곡인지 판단합니다.
@@ -52,22 +63,20 @@ function isSamePinnedTrack(
 export function useSpotifyPoller() {
   const { data: session } = useSession();
   const { setPlayback, updateProgress } = usePlayerStore();
+  const refreshSession = useSessionRefresh();
 
-  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  // 세션 객체는 갱신될 때마다 새로 만들어집니다. 토큰이 그대로라면 폴링을 다시
+  // 시작할 이유가 없으므로 토큰 값만 따로 꺼내 의존성으로 씁니다.
+  const accessToken = session?.accessToken ?? null;
 
   /**
-   * 폴링으로 확인한 진행 위치와 그것을 확인한 시각입니다.
+   * 폴링 사이의 진행 위치를 이어 주는 시계입니다.
    *
-   * 로컬 타이머가 스토어 값에 흐른 시간을 더해 나가는 방식이면, 이 훅이 실수로
-   * 두 곳에서 실행될 때 진행 위치가 두 배로 빨라집니다. 기준점에서 매번 다시
-   * 계산하면 몇 번을 실행하든 같은 값이 나옵니다.
+   * 스토어 값에 흐른 시간을 더해 나가는 대신, 마지막으로 확인한 기준 위치에서 매번
+   * 다시 계산합니다. 타이머가 느려지거나 멈췄다가 돌아와도 위치가 뒤처지지 않고,
+   * 실수로 타이머가 두 번 돌아도 같은 값이 나옵니다.
    */
-  const progressAnchorRef = useRef<{
-    trackKey: string;
-    progressMs: number;
-    at: number;
-  } | null>(null);
+  const clockRef = useRef<PlaybackClock | null>(null);
 
   /**
    * 고정된 곡을 기다리는 동안 마지막으로 관찰한 재생 곡.
@@ -78,28 +87,45 @@ export function useSpotifyPoller() {
     null
   );
 
-  // 1. Poll Spotify Playback State
+  // 1. 재생 상태를 주기적으로 조회합니다.
   useEffect(() => {
-    if (!session?.accessToken) return;
+    if (!accessToken) return;
 
-    const fetchPlayback = async () => {
-      const requestedAt = Date.now();
-      const data = await getCurrentlyPlaying(session.accessToken as string);
+    let disposed = false;
+    /** 요청마다 붙이는 번호. 늦게 도착한 예전 응답이 새 응답을 덮어쓰지 않게 합니다. */
+    let requestSeq = 0;
+    let appliedSeq = 0;
+    let lastResumePollAt = 0;
+    /** 재생 상태를 마지막으로 확인한 시각. 화면으로 돌아오면 그때부터 다시 셉니다. */
+    let lastConfirmedAt = Date.now();
+
+    /** 재생 중인 곡이 없습니다. */
+    const applyIdle = () => {
+      clockRef.current = null;
+
       const current = usePlayerStore.getState();
+      // 사용자가 선택해 둔 곡이 있으면 그 곡 정보를 그대로 유지합니다.
+      if (current.pinnedTrackId) return;
+      // Only clear if we were previously using Spotify or no provider
+      if (current.provider === "spotify" || current.provider === "none") {
+        setPlayback({ isPlaying: false, provider: "spotify" });
+      }
+    };
 
-      if (!data || !data.item) {
-        // 사용자가 선택해 둔 곡이 있으면 그 곡 정보를 그대로 유지합니다.
-        if (current.pinnedTrackId) return;
-        // Only clear if we were previously using Spotify or no provider
-        if (current.provider === "spotify" || current.provider === "none") {
-          setPlayback({ isPlaying: false, provider: "spotify" });
-        }
+    const applyPlayback = (
+      data: SpotifyCurrentlyPlaying,
+      requestedAt: number,
+      receivedAt: number
+    ) => {
+      const item = data.item;
+      if (!item) {
+        applyIdle();
         return;
       }
 
-      const playingKey = externalTrackKey("spotify", data.item.id);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const playingArtists: string[] = data.item.artists.map((a: any) => a.name);
+      const current = usePlayerStore.getState();
+      const playingKey = externalTrackKey("spotify", item.id);
+      const playingArtists = item.artists.map((artist) => artist.name);
 
       if (current.pinnedTrackId) {
         if (holdRef.current?.pinnedTrackId !== current.pinnedTrackId) {
@@ -108,7 +134,7 @@ export function useSpotifyPoller() {
 
         const pinnedTrackStarted = isSamePinnedTrack(
           playingKey,
-          data.item.name,
+          item.name,
           playingArtists,
           current.pinnedTrackId,
           current.title,
@@ -120,108 +146,159 @@ export function useSpotifyPoller() {
           holdRef.current.lastSeenKey !== null &&
           holdRef.current.lastSeenKey !== playingKey;
 
-        if (!pinnedTrackStarted && !trackChangedSinceHold) {
+        // 재생을 따라가던 화면이 새로고침되어 생긴 임시 고정은 기다리지 않고 풉니다.
+        const shouldRelease =
+          pinnedTrackStarted || trackChangedSinceHold || current.pinIsProvisional;
+
+        if (!shouldRelease) {
           // 아직은 페이지를 열기 전부터 재생 중이던 곡입니다. 화면을 덮어쓰지 않습니다.
           holdRef.current.lastSeenKey = playingKey;
+          // 고정이 풀리면 그때의 측정값에서 새로 출발하도록 시계를 비워 둡니다.
+          clockRef.current = null;
           return;
         }
 
         // 고정한 곡이 재생되기 시작했거나 사용자가 곡을 바꿨습니다.
         // 이제부터는 실제 재생 상태를 그대로 따라갑니다.
         holdRef.current = null;
-        usePlayerStore.setState({ pinnedTrackId: null });
+        usePlayerStore.setState({ pinnedTrackId: null, pinIsProvisional: false });
       }
 
-      // 응답이 도착하기까지 걸린 시간만큼 실제 재생은 더 진행되어 있습니다.
-      // 이를 보정하지 않으면 폴링할 때마다 가사가 뒤로 밀려 싱크가 어긋납니다.
-      // 스포티파이가 위치를 측정한 시점을 왕복 시간의 중간으로 보고 절반을 더합니다.
-      const roundTripMs = Date.now() - requestedAt;
-      const measuredProgressMs = data.is_playing
-        ? data.progress_ms + Math.min(roundTripMs / 2, 1000)
-        : data.progress_ms;
-
-      // 진행 위치는 뒤로 가지 않게 합니다.
-      //
-      // 폴링 응답은 몇백 밀리초 전의 값이라, 로컬 타이머가 앞서 있는 것이 정상입니다.
-      // 이를 그대로 덮어쓰면 3초마다 위치가 조금씩 되돌아가고, 그 순간이 가사 줄
-      // 경계와 겹치면 활성 줄이 앞뒤로 오가며 화면이 위아래로 튑니다.
-      const isSameTrack = current.trackId === playingKey;
-      const keepLocalProgress =
-        isSameTrack &&
-        data.is_playing &&
-        current.progressMs > measuredProgressMs &&
-        current.progressMs - measuredProgressMs < BACKWARD_TOLERANCE_MS;
-      const nextProgressMs = keepLocalProgress ? current.progressMs : measuredProgressMs;
-
-      // 다음 폴링까지 진행 위치를 계산할 기준점을 갱신합니다.
-      progressAnchorRef.current = {
+      // 화면의 위치가 실제 재생 위치로 수렴하도록 시계를 맞춥니다.
+      // 맞추는 규칙은 playback-clock.ts에 있습니다.
+      const clock = syncClock(clockRef.current, {
         trackKey: playingKey,
-        progressMs: nextProgressMs,
-        at: Date.now(),
-      };
+        isPlaying: data.is_playing,
+        progressMs: data.progress_ms ?? 0,
+        requestedAt,
+        receivedAt,
+      });
+      clockRef.current = clock;
+
+      const shownMs = readClock(clock, receivedAt);
+      const progressMs = item.duration_ms > 0 ? Math.min(shownMs, item.duration_ms) : shownMs;
 
       setPlayback({
         isPlaying: data.is_playing,
         trackId: playingKey,
-        title: data.item.name,
+        title: item.name,
         artist: playingArtists.join(", "),
-        albumArt: data.item.album.images[0]?.url,
-        duration: data.item.duration_ms / 1000, // Convert to seconds for store consistency
-        progressMs: nextProgressMs,
-        progress: nextProgressMs / 1000,
+        albumArt: item.album.images[0]?.url,
+        duration: item.duration_ms / 1000, // Convert to seconds for store consistency
+        progressMs,
+        progress: progressMs / 1000,
         provider: "spotify",
         isPlayerVisible: true, // Always show player when data is available
       });
     };
 
-    fetchPlayback(); // Initial fetch
+    /**
+     * 조회에 실패한 채로 시간이 꽤 흘렀다면, 재생 중이라는 표시를 내립니다.
+     * 다시 확인되는 대로 시계가 가리키는 위치에서 이어집니다.
+     */
+    const markUnconfirmed = () => {
+      if (Date.now() - lastConfirmedAt < PLAYBACK_STALE_MS) return;
 
-    const startPolling = () => {
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = setInterval(fetchPlayback, POLL_INTERVAL_MS);
+      const current = usePlayerStore.getState();
+      if (current.pinnedTrackId || current.provider !== "spotify" || !current.isPlaying) {
+        return;
+      }
+      setPlayback({ isPlaying: false });
     };
 
-    const stopPolling = () => {
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-    };
+    const poll = async () => {
+      const seq = ++requestSeq;
+      const requestedAt = Date.now();
 
-    // Handle visibility change to stop polling when tab is hidden
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopPolling();
+      const result = await getCurrentlyPlaying(accessToken);
+      if (disposed) return;
+
+      const receivedAt = Date.now();
+      // 화면이 멈춰 있던 동안 묵은 응답이거나, 더 나중에 보낸 요청의 응답을 이미
+      // 반영했다면 버립니다. 예전 상태로 화면을 되돌리면 안 됩니다.
+      if (receivedAt - requestedAt > MAX_RESPONSE_AGE_MS || seq < appliedSeq) return;
+
+      if (result.kind === "failed") {
+        markUnconfirmed();
+        return;
+      }
+
+      if (result.kind === "unauthorized") {
+        // 토큰이 만료되었습니다. 세션을 갱신하면 새 토큰으로 폴링이 다시 시작됩니다.
+        refreshSession();
+        markUnconfirmed();
+        return;
+      }
+
+      appliedSeq = seq;
+      lastConfirmedAt = receivedAt;
+
+      if (result.kind === "idle") {
+        applyIdle();
       } else {
-        fetchPlayback(); // Fetch immediately on resume
-        startPolling();
+        applyPlayback(result.data, requestedAt, receivedAt);
       }
     };
 
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    startPolling();
+    // 타이머는 멈추지 않고 계속 돌리되, 화면이 가려져 있는 동안에는 조회만 건너뜁니다.
+    //
+    // 예전에는 화면이 가려질 때 타이머를 끄고 다시 보일 때 켰는데, 휴대폰에서는 다시
+    // 보인다는 이벤트가 오지 않는 경우가 있어 그대로 폴링이 멈춰 버렸습니다. 이제는
+    // 그 이벤트를 놓쳐도 다음 주기에 스스로 조회를 재개합니다.
+    const pollIfVisible = () => {
+      if (!document.hidden) void poll();
+    };
+
+    // 화면으로 돌아오면 다음 주기를 기다리지 않고 바로 조회합니다.
+    const pollOnResume = () => {
+      if (document.hidden) return;
+
+      const now = Date.now();
+      if (now - lastResumePollAt < RESUME_POLL_GAP_MS) return;
+      lastResumePollAt = now;
+
+      // 돌아온 직후의 조회 실패를 오래 끊긴 것으로 오해하지 않게 합니다.
+      lastConfirmedAt = now;
+      void poll();
+    };
+
+    void poll(); // Initial fetch
+    const pollTimer = setInterval(pollIfVisible, POLL_INTERVAL_MS);
+
+    // 브라우저와 상황에 따라 돌아왔음을 알려 주는 이벤트가 다르므로 모두 듣습니다.
+    document.addEventListener("visibilitychange", pollOnResume);
+    window.addEventListener("pageshow", pollOnResume);
+    window.addEventListener("focus", pollOnResume);
+    window.addEventListener("online", pollOnResume);
 
     return () => {
-      stopPolling();
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      disposed = true;
+      clearInterval(pollTimer);
+      document.removeEventListener("visibilitychange", pollOnResume);
+      window.removeEventListener("pageshow", pollOnResume);
+      window.removeEventListener("focus", pollOnResume);
+      window.removeEventListener("online", pollOnResume);
     };
-  }, [session, setPlayback]);
+  }, [accessToken, setPlayback, refreshSession]);
 
   // 2. 폴링 사이의 진행 위치를 로컬에서 이어 줍니다.
   useEffect(() => {
-    progressIntervalRef.current = setInterval(() => {
-      const anchor = progressAnchorRef.current;
-      if (!anchor) return;
+    const progressTimer = setInterval(() => {
+      const clock = clockRef.current;
+      if (!clock || !clock.isPlaying) return;
 
       const current = usePlayerStore.getState();
       if (!current.isPlaying || current.provider !== "spotify") return;
       // 곡이 바뀌었는데 아직 새 기준점을 받지 못했다면 계산하지 않습니다.
-      if (current.trackId !== anchor.trackKey) return;
+      if (current.trackId !== clock.trackKey) return;
 
-      // 기준점에서 흐른 시간을 매번 다시 재므로, 탭이 백그라운드로 내려가
-      // 타이머가 느려져도 진행 위치가 뒤처지지 않습니다.
-      updateProgress(anchor.progressMs + (Date.now() - anchor.at));
+      // 화면이 오래 가려져 있다가 돌아오면 흐른 시간이 곡 길이를 넘을 수 있습니다.
+      // 새 재생 상태를 받기 전까지 곡의 끝을 넘어가지 않게 합니다.
+      const progressMs = readClock(clock, Date.now());
+      const durationMs = current.duration * 1000;
+      updateProgress(durationMs > 0 ? Math.min(progressMs, durationMs) : progressMs);
     }, PROGRESS_TICK_MS);
 
-    return () => {
-      if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
-    };
+    return () => clearInterval(progressTimer);
   }, [updateProgress]);
 }
